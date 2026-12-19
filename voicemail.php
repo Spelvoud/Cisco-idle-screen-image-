@@ -73,6 +73,9 @@ $config = [
 
     'dial_prefix'    => '',            // voorloopcijfer voor terugbellen naar buiten, bijv. '0'
     'voicemail_dial' => '*97',         // softkey "Bel VM" in de lijst, leeg = geen softkey
+    // Tekenset: 'auto' kiest ISO-8859-1 voor de 79xx-serie (o.a. 7975) en UTF-8 voor de rest (o.a. 8865).
+    // Ook 'UTF-8' of 'ISO-8859-1' mogelijk. Per toestel te overschrijven met ?cs=latin1 of ?cs=utf8 in de service-URL.
+    'charset'        => 'auto',
     'new_marker'     => '* ',          // voorvoegsel voor nieuwe berichten in de lijst
     'max_items'      => 100,           // CiscoIPPhoneMenu staat maximaal 100 items toe
 ];
@@ -94,8 +97,42 @@ function e(string $s): string
     return htmlspecialchars($s, ENT_XML1 | ENT_QUOTES, 'UTF-8');
 }
 
+/** Tekenset voor dit toestel: 'UTF-8' of 'ISO-8859-1'. */
+function charset(): string
+{
+    global $config;
+    $cs = strtolower($_GET['cs'] ?? '');
+    if ($cs === 'latin1') {
+        return 'ISO-8859-1';
+    }
+    if ($cs === 'utf8') {
+        return 'UTF-8';
+    }
+    if (strtolower($config['charset']) !== 'auto') {
+        return strtoupper($config['charset']) === 'ISO-8859-1' ? 'ISO-8859-1' : 'UTF-8';
+    }
+    // Cisco-telefoons sturen hun model mee, bijv. "CP-7975G" of "CP-8865"
+    $model = $_SERVER['HTTP_X_CISCOIPPHONEMODELNAME'] ?? ($_SERVER['HTTP_USER_AGENT'] ?? '');
+    return preg_match('/\b(CP-)?79\d\d/i', $model) ? 'ISO-8859-1' : 'UTF-8';
+}
+
+/** Kort een tekst in tot de maximale lengte van een XML-veld (Title/Prompt 32, MenuItem Name 64). */
+function fit(string $s, int $max): string
+{
+    return mb_strlen($s, 'UTF-8') > $max ? rtrim(mb_substr($s, 0, $max - 1, 'UTF-8')) . '.' : $s;
+}
+
+/** Tekst uit de spool naar geldige UTF-8 (Asterisk kan namen ook als Latin-1 opslaan). */
+function to_utf8(string $s): string
+{
+    return mb_check_encoding($s, 'UTF-8') ? $s : mb_convert_encoding($s, 'UTF-8', 'ISO-8859-1');
+}
+
 function self_url(array $params = []): string
 {
+    if (isset($_GET['cs']) && in_array($_GET['cs'], ['latin1', 'utf8'], true)) {
+        $params['cs'] = $_GET['cs'];   // keuze voor de tekenset meenemen naar het volgende scherm
+    }
     $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
     $host   = $_SERVER['HTTP_HOST'] ?? 'localhost';
     $url    = $scheme . '://' . $host . ($_SERVER['SCRIPT_NAME'] ?? '/voicemail.php');
@@ -109,10 +146,16 @@ function softkey(string $name, string $url, int $pos): string
 
 function send_xml(string $xml): void
 {
-    header('Content-Type: text/xml; charset=utf-8');
+    $cs = charset();
+    if ($cs === 'ISO-8859-1') {
+        // Tekens buiten Latin-1 worden zo goed mogelijk benaderd (bijv. "€" -> "EUR")
+        $converted = function_exists('iconv') ? @iconv('UTF-8', 'ISO-8859-1//TRANSLIT', $xml) : false;
+        $xml = $converted !== false ? $converted : mb_convert_encoding($xml, 'ISO-8859-1', 'UTF-8');
+    }
+    header('Content-Type: text/xml; charset=' . strtolower($cs));
     header('Cache-Control: no-cache, max-age=0');
     header('Expires: -1');
-    echo '<?xml version="1.0" encoding="UTF-8"?>' . "\n" . $xml;
+    echo '<?xml version="1.0" encoding="' . $cs . '"?>' . "\n" . $xml;
     exit;
 }
 
@@ -122,7 +165,7 @@ function text_screen(string $title, string $prompt, string $text, array $softkey
     foreach (array_values($softkeys) as $i => [$name, $url]) {
         $keys .= softkey($name, $url, $i + 1);
     }
-    send_xml("<CiscoIPPhoneText><Title>" . e($title) . "</Title><Prompt>" . e($prompt) . "</Prompt>"
+    send_xml("<CiscoIPPhoneText><Title>" . e(fit($title, 32)) . "</Title><Prompt>" . e(fit($prompt, 32)) . "</Prompt>"
         . "<Text>" . e($text) . "</Text>$keys</CiscoIPPhoneText>");
 }
 
@@ -190,7 +233,7 @@ function parse_msg_txt(string $file): array
     $name = $number = '';
     $cid = $info['callerid'] ?? '';
     if (preg_match('/^\s*"?([^"<]*)"?\s*<([^>]*)>/', $cid, $m)) {
-        [$name, $number] = [trim($m[1]), trim($m[2])];
+        [$name, $number] = [to_utf8(trim($m[1])), trim($m[2])];
     } else {
         $number = trim($cid, ' "');
     }
@@ -504,10 +547,12 @@ function list_screen(string $mailbox, string $token): void
 
     $items = '';
     foreach (array_slice($messages, 0, (int)$config['max_items']) as $msg) {
-        $label = ($msg['folder'] === 'INBOX' ? $config['new_marker'] : '')
-            . caller_label($msg) . '  ' . nice_date($msg['time']) . '  (' . nice_duration($msg['duration']) . ')';
+        // Alleen de naam inkorten, zodat datum en duur altijd zichtbaar blijven (Name: max. 64 tekens)
+        $prefix = $msg['folder'] === 'INBOX' ? $config['new_marker'] : '';
+        $suffix = '  ' . nice_date($msg['time']) . '  (' . nice_duration($msg['duration']) . ')';
+        $label  = $prefix . fit(caller_label($msg), 64 - mb_strlen($prefix . $suffix, 'UTF-8')) . $suffix;
         $url = self_url(['action' => 'msg', 'id' => $msg['key'], 't' => $token]);
-        $items .= '<MenuItem><Name>' . e($label) . '</Name><URL>' . e($url) . '</URL></MenuItem>';
+        $items .= '<MenuItem><Name>' . e(fit($label, 64)) . '</Name><URL>' . e($url) . '</URL></MenuItem>';
     }
     if ($items === '') {
         text_screen("Voicemail $mailbox", 'Geen berichten', 'U heeft geen voicemailberichten.', [
@@ -529,10 +574,12 @@ function list_screen(string $mailbox, string $token): void
         . $items . $keys . '</CiscoIPPhoneMenu>');
 }
 
-function detail_screen(string $mailbox, string $token, array $msg, string $prompt = ''): void
+function detail_screen(string $mailbox, string $token, array $msg, string $error = ''): void
 {
     global $config;
-    $text = 'Van: ' . ($msg['name'] !== '' ? $msg['name'] : '-') . "\n"
+    // Foutmeldingen bovenaan in de tekst: de prompt is op de 79xx maar 32 tekens breed
+    $text = ($error !== '' ? "Fout: $error\n\n" : '')
+        . 'Van: ' . ($msg['name'] !== '' ? $msg['name'] : '-') . "\n"
         . 'Nummer: ' . ($msg['number'] !== '' ? $msg['number'] : 'Onbekend') . "\n"
         . 'Datum: ' . nice_date($msg['time']) . "\n"
         . 'Duur: ' . nice_duration($msg['duration']) . "\n"
@@ -545,7 +592,7 @@ function detail_screen(string $mailbox, string $token, array $msg, string $promp
     $keys[] = ['Wissen', self_url(['action' => 'delask', 'id' => $msg['key'], 't' => $token])];
     $keys[] = ['Terug', self_url(['action' => 'list', 't' => $token])];
 
-    text_screen(caller_label($msg), $prompt !== '' ? $prompt : FOLDERS[$msg['folder']] . ' bericht', $text, $keys);
+    text_screen(caller_label($msg), $error !== '' ? 'Afspelen mislukt' : FOLDERS[$msg['folder']] . ' bericht', $text, $keys);
 }
 
 // ---------------------------------------------------------------------------------------------

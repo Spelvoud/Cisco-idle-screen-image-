@@ -75,4 +75,15 @@ De berichten komen uit de voicemail-spool van Asterisk / FreePBX
 - Voeg in CUCM een IP Phone Service toe met URL `http://server/pad/voicemail.php` (of `...?mb=100` om de mailbox vast te zetten)
   en koppel die eventueel aan de *Messages*-knop van het toestel.
 
-Vereist PHP 7.4+ met curl (voor `rtp`) en eventueel posix.
+## Cisco 7975 en andere 79xx-toestellen
+
+Het script werkt ook op de 7975. Verschillen met de 8865:
+
+- **Tekenset**: met `charset => 'auto'` (standaard) krijgen 79xx-toestellen ISO-8859-1 en de rest UTF-8, op basis van
+  de header `x-CiscoIPPhoneModelName` die de telefoon meestuurt. Werkt dat niet, zet dan `?cs=latin1` (of `?cs=utf8`)
+  in de service-URL. Tekens buiten Latin-1 worden benaderd (bijv. `€` wordt `EUR`).
+- Titels en prompts worden ingekort tot 32 tekens en menu-items tot 64; foutmeldingen staan in de tekst, niet in de prompt.
+- De *Messages*-knop van de 7975 kan geen service openen: zet de service op een lijnknop (*Service URL* in de phone button template).
+- Voor `ami` moet het `channel` passen bij hoe het toestel op Asterisk staat, bijv. `SIP/{mailbox}` of `SCCP/{mailbox}`.
+
+Vereist PHP 7.4+ met mbstring, curl (voor `rtp`) en eventueel iconv en posix.
